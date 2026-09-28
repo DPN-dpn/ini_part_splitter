@@ -2,6 +2,9 @@ import re
 from typing import List, Dict, Iterable, Optional, Tuple
 from dataclasses import dataclass, asdict
 
+from .parsers import ALL_PARSERS
+from .parsers.drawindexed import DrawIndexedParser
+
 
 @dataclass
 class PartInfo:
@@ -11,81 +14,63 @@ class PartInfo:
     meta: Optional[Dict] = None
 
 
-def _extract_drawindexed_from_lines(
+def _extract_draw_entries_from_lines(
     lines: Iterable[str], counter: int, variables: Dict[str, int]
 ) -> Tuple[List[PartInfo], int]:
-    # 섹션 내용에서 주석과 drawindexed만 필터링 (원본 순서 유지)
-    filtered = []
-    for raw in lines:
-        s = raw.strip()
-        if not s:
-            continue
-        low = s.lower()
-        if s.startswith(";") or s.startswith("#") or low.startswith("drawindexed"):
-            filtered.append(s)
+    """섹션 줄 목록을 받아 등록된 모든 파서로 파츠 정보를 추출합니다."""
+
+    # 파서 인스턴스 생성
+    parsers = []
+    for cls in ALL_PARSERS:
+        if cls is DrawIndexedParser:
+            parsers.append(cls(variables))
+        else:
+            parsers.append(cls())
+
+    def _parse_comment(line: str) -> str:
+        m = re.match(r"^[;#]\s*(.*?)(?:\s*\(\d+\))?\s*$", line)
+        return m.group(1).strip() if m else line.lstrip(";#").strip()
 
     temp_results = []
-    seen_values = set()
-    last_comment = None
+    seen_values: set = set()
+    last_comment: Optional[str] = None
 
-    for item in filtered:
-        if item.startswith(";") or item.startswith("#"):
-            m = re.match(r"^[;#]\s*(.*?)(?:\s*\(\d+\))?\s*$", item)
-            if m:
-                last_comment = m.group(1).strip()
-            else:
-                last_comment = item.lstrip(";#").strip()
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        line_lower = line.lower()
+
+        # 주석 추적
+        if line.startswith(";") or line.startswith("#"):
+            last_comment = _parse_comment(line)
             continue
 
-        # drawindexed 처리
-        if item.lower().startswith("drawindexed"):
-            parts_eq = item.split("=", 1)
-            if len(parts_eq) != 2:
+        # 관련 파서 탐색
+        for parser in parsers:
+            if not parser.is_relevant(line_lower):
                 continue
-            val = parts_eq[1].strip()
-            
-            tokens = [t.strip() for t in val.split(',')]
-            if len(tokens) < 2:
-                continue
-                
-            resolved = []
-            valid = True
-            for token in tokens:
-                token_lower = token.lower()
-                if token_lower.startswith('$'):
-                    if token_lower in variables:
-                        resolved.append(variables[token_lower])
-                    else:
-                        valid = False
-                        break
-                elif token.isdigit():
-                    resolved.append(int(token))
-                else:
-                    valid = False
-                    break
-                    
-            if not valid:
-                continue
-                
-            if len(resolved) >= 3 and resolved[2] != 0:
-                continue
-                
-            resolved_tuple = tuple(resolved)
-            if resolved_tuple in seen_values:
-                continue
-            seen_values.add(resolved_tuple)
-            
-            if len(resolved) >= 2:
-                temp_results.append(
-                    {
-                        "start_index": resolved[1],
-                        "index_count": resolved[0],
-                        "comment": last_comment,
-                    }
-                )
 
-    # 같은 주석 그룹별로 네이밍(같은 주석이면 _1, _2 ...), 주석 없으면 part_N
-    comment_groups = {}
+            # drawindexed 파서는 한 줄로 바로 결과가 나옴
+            if isinstance(parser, DrawIndexedParser):
+                result = parser.flush(line=line, line_lower=line_lower)
+            else:
+                # 누적 파서: 값 저장
+                parser.feed(line, line_lower)
+                result = parser.flush(line=line, line_lower=line_lower)
+
+            if result is None:
+                break
+
+            key = (result["index_count"], result["start_index"], 0)
+            if key in seen_values:
+                break
+            seen_values.add(key)
+            temp_results.append({**result, "comment": last_comment})
+            break  # 한 줄은 한 파서만 처리
+
+    # 주석 그룹별 이름 결정
+    comment_groups: Dict[str, list] = {}
     for item in temp_results:
         c = item["comment"]
         if c:
@@ -96,10 +81,7 @@ def _extract_drawindexed_from_lines(
         c = item["comment"]
         if c:
             group = comment_groups[c]
-            if len(group) == 1:
-                name = c
-            else:
-                name = f"{c}_{group.index(item) + 1}"
+            name = c if len(group) == 1 else f"{c}_{group.index(item) + 1}"
         else:
             name = f"part_{counter}"
             counter += 1
@@ -129,7 +111,8 @@ def _build_parts_map_dataclass(
                 s = s[:idx]
         return s.strip()
 
-    variables = {}
+    # 전체 섹션에서 전역 변수 수집
+    variables: Dict[str, int] = {}
     for sec_name, lines in sections.items():
         for line in lines:
             line = _strip_inline_comment(line)
@@ -137,7 +120,7 @@ def _build_parts_map_dataclass(
             if match:
                 variables[match.group(1).lower()] = int(match.group(2))
 
-    # TextureOverride 섹션에서 ib = {resource} 구간만 수집
+    # TextureOverride 섹션에서 ib = {resource} 이후 구간 수집
     ranges = []
     for sec, lines in sections.items():
         if not sec.startswith("TextureOverride"):
@@ -164,19 +147,19 @@ def _build_parts_map_dataclass(
             ranges.append((sec, start_idx, len(lines)))
 
     # 중복 제거(순서 유지)
-    seen_ranges = set()
+    seen_ranges: set = set()
     ordered_ranges = []
     for r in ranges:
         if r not in seen_ranges:
             seen_ranges.add(r)
             ordered_ranges.append(r)
 
-    # 각 범위에서 주석+drawindexed만 남겨 파츠 추출
+    # 각 범위에서 파츠 추출
     counter = 1
     parts: List[PartInfo] = []
     for sec, start, end in ordered_ranges:
         sec_lines = list(sections.get(sec, []))[start:end]
-        new_parts, counter = _extract_drawindexed_from_lines(sec_lines, counter, variables)
+        new_parts, counter = _extract_draw_entries_from_lines(sec_lines, counter, variables)
         parts.extend(new_parts)
 
     return parts
@@ -185,8 +168,8 @@ def _build_parts_map_dataclass(
 def build_parts_map(sections: Dict[str, Iterable[str]], resource: str) -> List[Dict]:
     parts = _build_parts_map_dataclass(sections, resource)
 
-    # drawindexed (start_index, index_count) 기준으로 중복 제거 — 첫 등장 우선 보존
-    seen = set()
+    # (start_index, index_count) 기준 중복 제거 — 첫 등장 우선 보존
+    seen: set = set()
     unique_parts = []
     for p in parts:
         key = (p.start_index, p.index_count)
