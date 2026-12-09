@@ -1,9 +1,11 @@
 """
 헤드리스 백그라운드 Blender 프로세스(--background --factory-startup)에서 실행되는
-병렬 파츠 분리 워커 스크립트.
+동적 작업 큐(work-stealing) 기반 병렬 파츠 분리 워커 스크립트.
 
-여러 워커가 동일한 input.blend(읽기 전용)를 공유하고, 각자 할당받은
-assigned_parts 샤드만 병렬로 분리해 개별 임시 .blend로 내보냅니다.
+- 시작 시 input.blend(읽기 전용)를 1회 로드하고 calc_loop_triangles()를 1회 계산한 뒤
+  메인 프로세스에 READY 신호를 보냅니다.
+- 이후 stdin으로 작업(JSON 1줄)을 받아 처리하고, 완료 즉시 다시 READY를 보내
+  먼저 끝난 워커가 다음 파츠를 곧바로 가져갑니다.
 """
 
 import json
@@ -88,6 +90,112 @@ def _separate_poly_set(orig_obj, poly_indices, scene_col, view_layer):
     return separated
 
 
+def _handle_part_task(
+    task, orig_obj, tri_poly_indices, total_indices, total_parts, temp_dir, scene_col, view_layer
+):
+    orig_idx = int(task["orig_idx"])
+    name = task.get("name") or "part"
+    start = int(task.get("start_index", 0))
+    count = int(task.get("index_count", 0))
+
+    _emit(f"START|{orig_idx}|{total_parts}|{name}")
+
+    if count <= 0:
+        _emit(f"SKIP|{orig_idx}|{total_parts}|{name}|empty_count")
+        return
+
+    if start < 0 or start + count > total_indices:
+        _emit(
+            f"WARN|Invalid drawIndexed range for part {name}: {start},{count} (0~{total_indices})"
+        )
+        _emit(f"SKIP|{orig_idx}|{total_parts}|{name}|invalid_range")
+        return
+
+    first_tri = start // 3
+    last_tri = (start + count - 1) // 3
+    poly_arr = np.unique(tri_poly_indices[first_tri : last_tri + 1])
+    if poly_arr.size == 0:
+        _emit(f"SKIP|{orig_idx}|{total_parts}|{name}|no_polys")
+        return
+
+    separated = _separate_poly_set(orig_obj, poly_arr.tolist(), scene_col, view_layer)
+    if not separated:
+        _emit(f"SKIP|{orig_idx}|{total_parts}|{name}|no_faces")
+        return
+
+    out_blend = os.path.join(temp_dir, f"part_{orig_idx:05d}.blend")
+    obj_names = []
+    for s_idx, o in enumerate(separated):
+        o.name = f"__inips_p_{orig_idx}_{s_idx}"
+        obj_names.append(o.name)
+
+    bpy.data.libraries.write(out_blend, set(separated), compress=False)
+
+    for o in separated:
+        _remove_obj_and_mesh(o)
+
+    payload = json.dumps(
+        {
+            "index": orig_idx,
+            "total": total_parts,
+            "name": name,
+            "blend": out_blend,
+            "obj_names": obj_names,
+        },
+        ensure_ascii=False,
+    )
+    _emit(f"PART|{payload}")
+
+
+def _handle_remaining_task(
+    orig_obj, poly_count, tri_poly_indices, total_indices, total_parts, all_parts_ranges, temp_dir, scene_col, view_layer
+):
+    if not all_parts_ranges:
+        return
+
+    all_used_mask = np.zeros(poly_count, dtype=np.bool_)
+    for start, count in all_parts_ranges:
+        if count <= 0 or start < 0 or start + count > total_indices:
+            continue
+        first_tri = start // 3
+        last_tri = (start + count - 1) // 3
+        all_used_mask[tri_poly_indices[first_tri : last_tri + 1]] = True
+
+    if not np.any(all_used_mask):
+        return
+
+    remaining_indices = np.flatnonzero(~all_used_mask)
+    if remaining_indices.size == 0:
+        return
+
+    _emit(f"START|{total_parts}|{total_parts}|part_remaining")
+    separated = _separate_poly_set(
+        orig_obj, remaining_indices.tolist(), scene_col, view_layer
+    )
+    if not separated:
+        return
+
+    out_blend = os.path.join(temp_dir, "part_remaining.blend")
+    obj_names = []
+    for s_idx, o in enumerate(separated):
+        o.name = f"__inips_rem_{s_idx}"
+        obj_names.append(o.name)
+
+    bpy.data.libraries.write(out_blend, set(separated), compress=False)
+    for o in separated:
+        _remove_obj_and_mesh(o)
+
+    payload = json.dumps(
+        {
+            "name": "part_remaining",
+            "blend": out_blend,
+            "obj_names": obj_names,
+        },
+        ensure_ascii=False,
+    )
+    _emit(f"REMAINING|{payload}")
+
+
 def main():
     argv = sys.argv
     if "--" not in argv:
@@ -101,14 +209,11 @@ def main():
     input_blend = cfg["input_blend"]
     temp_dir = cfg["temp_dir"]
     export_obj_name = cfg["export_obj_name"]
-    assigned_parts = cfg["assigned_parts"]
     total_parts = int(cfg["total_parts"])
-    compute_remaining = bool(cfg.get("compute_remaining", False))
     all_parts_ranges = cfg.get("all_parts_ranges") or []
 
     _clear_default_scene()
 
-    # 입력 .blend에서 대상 오브젝트 로드 (읽기 전용 공유)
     with bpy.data.libraries.load(input_blend, link=False) as (data_from, data_to):
         if export_obj_name in data_from.objects:
             data_to.objects = [export_obj_name]
@@ -126,7 +231,6 @@ def main():
     orig_obj.hide_viewport = False
     orig_obj.hide_set(False)
 
-    # loop_triangles 단 1회만 계산 + C 레벨 foreach_get 추출
     orig_mesh = orig_obj.data
     poly_count = len(orig_mesh.polygons)
     orig_mesh.calc_loop_triangles()
@@ -138,101 +242,43 @@ def main():
     if tri_count > 0:
         tris.foreach_get("polygon_index", tri_poly_indices)
 
-    # 이 워커에 할당된 파츠 샤드 처리
-    for part in assigned_parts:
-        orig_idx = int(part["orig_idx"])
-        name = part.get("name") or "part"
-        start = int(part.get("start_index", 0))
-        count = int(part.get("index_count", 0))
+    # 준비 완료 보고 → 메인 매니저가 동적 큐에서 작업을 내려줌
+    _emit("READY")
 
-        _emit(f"START|{orig_idx}|{total_parts}|{name}")
-
-        if count <= 0:
-            _emit(f"SKIP|{orig_idx}|{total_parts}|{name}|empty_count")
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
             continue
+        task = json.loads(line)
+        task_type = task.get("type")
 
-        if start < 0 or start + count > total_indices:
-            _emit(
-                f"WARN|Invalid drawIndexed range for part {name}: {start},{count} (0~{total_indices})"
+        if task_type == "STOP":
+            break
+        elif task_type == "PART":
+            _handle_part_task(
+                task,
+                orig_obj,
+                tri_poly_indices,
+                total_indices,
+                total_parts,
+                temp_dir,
+                scene_col,
+                view_layer,
             )
-            _emit(f"SKIP|{orig_idx}|{total_parts}|{name}|invalid_range")
-            continue
-
-        first_tri = start // 3
-        last_tri = (start + count - 1) // 3
-        poly_arr = np.unique(tri_poly_indices[first_tri : last_tri + 1])
-        if poly_arr.size == 0:
-            _emit(f"SKIP|{orig_idx}|{total_parts}|{name}|no_polys")
-            continue
-
-        separated = _separate_poly_set(
-            orig_obj, poly_arr.tolist(), scene_col, view_layer
-        )
-        if not separated:
-            _emit(f"SKIP|{orig_idx}|{total_parts}|{name}|no_faces")
-            continue
-
-        out_blend = os.path.join(temp_dir, f"part_{orig_idx:05d}.blend")
-        obj_names = []
-        for s_idx, o in enumerate(separated):
-            o.name = f"__inips_p_{orig_idx}_{s_idx}"
-            obj_names.append(o.name)
-
-        bpy.data.libraries.write(out_blend, set(separated), compress=False)
-
-        # 워커 메모리 즉시 회수
-        for o in separated:
-            _remove_obj_and_mesh(o)
-
-        payload = json.dumps(
-            {
-                "index": orig_idx,
-                "total": total_parts,
-                "name": name,
-                "blend": out_blend,
-                "obj_names": obj_names,
-            },
-            ensure_ascii=False,
-        )
-        _emit(f"PART|{payload}")
-
-    # 담당 워커 1개만 잔여 파츠(part_remaining) 생성
-    if compute_remaining and all_parts_ranges:
-        all_used_mask = np.zeros(poly_count, dtype=np.bool_)
-        for start, count in all_parts_ranges:
-            if count <= 0 or start < 0 or start + count > total_indices:
-                continue
-            first_tri = start // 3
-            last_tri = (start + count - 1) // 3
-            all_used_mask[tri_poly_indices[first_tri : last_tri + 1]] = True
-
-        if np.any(all_used_mask):
-            remaining_indices = np.flatnonzero(~all_used_mask)
-            if remaining_indices.size > 0:
-                _emit(f"START|{total_parts}|{total_parts}|part_remaining")
-                separated = _separate_poly_set(
-                    orig_obj, remaining_indices.tolist(), scene_col, view_layer
-                )
-                if separated:
-                    out_blend = os.path.join(temp_dir, "part_remaining.blend")
-                    obj_names = []
-                    for s_idx, o in enumerate(separated):
-                        o.name = f"__inips_rem_{s_idx}"
-                        obj_names.append(o.name)
-
-                    bpy.data.libraries.write(out_blend, set(separated), compress=False)
-                    for o in separated:
-                        _remove_obj_and_mesh(o)
-
-                    payload = json.dumps(
-                        {
-                            "name": "part_remaining",
-                            "blend": out_blend,
-                            "obj_names": obj_names,
-                        },
-                        ensure_ascii=False,
-                    )
-                    _emit(f"REMAINING|{payload}")
+            _emit("READY")
+        elif task_type == "REMAINING":
+            _handle_remaining_task(
+                orig_obj,
+                poly_count,
+                tri_poly_indices,
+                total_indices,
+                total_parts,
+                all_parts_ranges,
+                temp_dir,
+                scene_col,
+                view_layer,
+            )
+            _emit("READY")
 
     del tri_poly_indices
     _remove_obj_and_mesh(orig_obj)

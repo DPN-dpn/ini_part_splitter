@@ -1,13 +1,13 @@
 """
-메인 Blender에서 다중 백그라운드 헤드리스 워커 프로세스를 병렬 관리하는 매니저.
+메인 Blender에서 동적 작업 큐(work-stealing) 기반 다중 백그라운드 워커를 관리하는 매니저.
 
-- 여러 개의 headless Blender 프로세스가 input.blend(읽기 전용)를 공유하고,
-  LPT(Longest-Processing-Time-First) 부하 분산으로 파츠를 병렬 분리합니다.
-- bpy.app.timers로 비차단 폴링을 수행하므로 메인 Blender가 응답없음에 빠지지 않고
-  작업 중에도 자유롭게 다른 작업을 할 수 있습니다.
-- 파츠가 1개 끝날 때마다 즉시 씬/컬렉션으로 불러오고 패널 진행률을 갱신합니다.
+- 모든 워커가 동일한 input.blend(읽기 전용)를 공유하고, 작업을 끝낸 워커가
+  READY 신호를 보내면 메인 프로세스가 공유 큐에서 다음 파츠를 stdin으로 즉시 배정합니다.
+- 큰 파츠부터 먼저 큐에서 꺼내는(LPT) 동적 분배로 워커 간 유휴 시간을 최소화합니다.
+- bpy.app.timers로 비차단 폴링을 수행해 메인 Blender 응답없음을 방지합니다.
 """
 
+from collections import deque
 import json
 import os
 import queue
@@ -24,23 +24,16 @@ _active_job = None
 _last_status_message = ""
 
 
-def distribute_parts_to_workers(parts_map, worker_count: int):
-    """파츠 목록을 index_count 기준 LPT 탐욕 알고리즘으로 워커들에 균등 분배합니다.
+def build_dynamic_task_queue(parts_map) -> deque:
+    """파츠 목록을 index_count 내림차순(LPT)으로 정렬한 동적 작업 큐를 생성합니다.
 
-    Returns:
-        (shards, remaining_worker_id)
-        - shards: List[List[dict]] (각 파츠 dict에 'orig_idx' 포함)
-        - remaining_worker_id: 가장 부하가 적은 워커 인덱스 (part_remaining 담당)
+    큰 파츠를 먼저 시작하고 작은 파츠로 뒤쪽 빈틈을 채워 모든 워커가 거의 동시에 끝나도록 합니다.
     """
-    n_parts = len(parts_map)
-    w = max(1, min(int(worker_count), n_parts)) if n_parts > 0 else 1
-    shards = [[] for _ in range(w)]
-    loads = [0] * w
-
-    indexed = []
+    tasks = []
     for idx, p in enumerate(parts_map):
         if isinstance(p, dict):
             item = {
+                "type": "PART",
                 "orig_idx": idx,
                 "name": p.get("name") or "part",
                 "start_index": int(p.get("start_index", 0)),
@@ -48,26 +41,17 @@ def distribute_parts_to_workers(parts_map, worker_count: int):
             }
         else:
             item = {
+                "type": "PART",
                 "orig_idx": idx,
                 "name": getattr(p, "name", None) or "part",
                 "start_index": int(getattr(p, "start_index", 0) or 0),
                 "index_count": int(getattr(p, "index_count", 0) or 0),
             }
-        indexed.append(item)
+        tasks.append(item)
 
-    # 큰 파츠부터 가장 부하가 적은 워커에 배정해 병렬 완료 편차 최소화
-    indexed.sort(key=lambda x: x["index_count"], reverse=True)
-    for item in indexed:
-        lightest = min(range(w), key=lambda k: loads[k])
-        shards[lightest].append(item)
-        loads[lightest] += max(1, item["index_count"])
-
-    # 각 워커 내부는 원래 파츠 순서대로 정렬
-    for s in shards:
-        s.sort(key=lambda x: x["orig_idx"])
-
-    remaining_worker_id = min(range(w), key=lambda k: loads[k])
-    return shards, remaining_worker_id
+    tasks.sort(key=lambda x: x["index_count"], reverse=True)
+    tasks.append({"type": "REMAINING"})
+    return deque(tasks)
 
 
 def _redraw_ui():
@@ -137,6 +121,7 @@ class _BackgroundSplitJob:
         self,
         procs,
         msg_queue,
+        pending_tasks,
         temp_dir,
         orig_obj_name,
         orig_mat_names,
@@ -146,10 +131,10 @@ class _BackgroundSplitJob:
         new_col_name,
         total_parts,
         worker_count,
-        worker_totals,
     ):
-        self.procs = procs  # List[subprocess.Popen]
+        self.procs = procs
         self.msg_queue = msg_queue
+        self.pending_tasks = pending_tasks
         self.temp_dir = temp_dir
 
         self.orig_obj_name = orig_obj_name
@@ -168,7 +153,6 @@ class _BackgroundSplitJob:
                 "state": "init",
                 "current_name": "초기화 중...",
                 "completed": 0,
-                "total": worker_totals[wid],
             }
             for wid in range(worker_count)
         ]
@@ -188,7 +172,7 @@ def is_running() -> bool:
 
 
 def get_job_status():
-    """UI 패널 표시용 전체 진행률과 워커별 상태를 반환합니다."""
+    """UI 패널 표시용 전체 진행률과 워커별 실시간 상태를 반환합니다."""
     job = _active_job
     if job is None:
         return None
@@ -210,6 +194,26 @@ def get_job_status():
 
 def get_last_status_message() -> str:
     return _last_status_message
+
+
+def _dispatch_next_task(job: _BackgroundSplitJob, worker_id: int):
+    """대기 큐에서 다음 작업을 꺼내 해당 워커의 stdin으로 즉시 전송합니다."""
+    if job.cancelled or worker_id < 0 or worker_id >= len(job.procs):
+        return
+    proc = job.procs[worker_id]
+    if proc is None or proc.stdin is None or proc.poll() is not None:
+        return
+    try:
+        if job.pending_tasks:
+            task = job.pending_tasks.popleft()
+            proc.stdin.write(json.dumps(task, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        else:
+            proc.stdin.write('{"type":"STOP"}\n')
+            proc.stdin.flush()
+            proc.stdin.close()
+    except Exception:
+        pass
 
 
 def _reader_thread(worker_id: int, proc, msg_queue):
@@ -343,7 +347,10 @@ def _poll_timer():
             tag = parts[0]
             rest = parts[1] if len(parts) > 1 else ""
 
-            if tag == "START":
+            if tag == "READY":
+                _dispatch_next_task(job, worker_id)
+
+            elif tag == "START":
                 fields = rest.split("|", 2)
                 if len(fields) == 3 and w_info is not None:
                     w_info["state"] = "working"
@@ -378,6 +385,8 @@ def _poll_timer():
                 if created:
                     job.success_count += created
                     job.remaining_created = True
+                if w_info is not None:
+                    w_info["completed"] += 1
                 changed = True
 
             elif tag == "ERROR":
@@ -434,7 +443,7 @@ def _poll_timer():
 
 
 def start_job(context, target_obj, parts_map, new_collection, worker_count=None):
-    """다중 백그라운드 헤드리스 Blender 프로세스로 파츠 분리 작업을 병렬 시작합니다."""
+    """동적 작업 큐 기반 다중 백그라운드 워커로 파츠 분리를 시작합니다."""
     global _active_job, _last_status_message
 
     if is_running():
@@ -447,11 +456,12 @@ def start_job(context, target_obj, parts_map, new_collection, worker_count=None)
         cpu_cnt = os.cpu_count() or 2
         worker_count = min(4, max(1, cpu_cnt // 2))
 
-    shards, remaining_worker_id = distribute_parts_to_workers(parts_map, worker_count)
-    actual_workers = len(shards)
+    pending_tasks = build_dynamic_task_queue(parts_map)
+    actual_workers = max(1, min(int(worker_count), len(parts_map)))
 
     temp_dir = tempfile.mkdtemp(prefix="inips_bg_")
     input_blend = os.path.join(temp_dir, "input.blend")
+    args_json = os.path.join(temp_dir, "args.json")
     worker_script = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "bg_worker.py"
     )
@@ -463,7 +473,7 @@ def start_job(context, target_obj, parts_map, new_collection, worker_count=None)
     orig_parent_name = target_obj.parent.name if target_obj.parent else None
     orig_matrix_parent_inverse = target_obj.matrix_parent_inverse.copy()
 
-    # 순수 메시만 담은 경량 export 복사본 생성 (텍스처/머티리얼/모디파이어 직렬화 생략)
+    # 순수 메시만 담은 경량 export 복사본 생성
     export_obj = target_obj.copy()
     export_mesh = target_obj.data.copy()
     export_obj.data = export_mesh
@@ -489,38 +499,36 @@ def start_job(context, target_obj, parts_map, new_collection, worker_count=None)
         for p in parts_map
     ]
 
+    # 모든 워커가 공유하는 단일 설정 파일
+    cfg = {
+        "input_blend": input_blend,
+        "temp_dir": temp_dir,
+        "export_obj_name": export_obj_name,
+        "total_parts": len(parts_map),
+        "all_parts_ranges": all_parts_ranges,
+    }
+    with open(args_json, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False)
+
+    cmd = [
+        bpy.app.binary_path,
+        "--background",
+        "--factory-startup",
+        "--python",
+        worker_script,
+        "--",
+        args_json,
+    ]
+
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     procs = []
     msg_queue = queue.Queue()
 
     try:
-        for wid, shard in enumerate(shards):
-            args_json = os.path.join(temp_dir, f"args_{wid}.json")
-            is_rem_worker = wid == remaining_worker_id
-            cfg = {
-                "worker_id": wid,
-                "input_blend": input_blend,
-                "temp_dir": temp_dir,
-                "export_obj_name": export_obj_name,
-                "assigned_parts": shard,
-                "total_parts": len(parts_map),
-                "compute_remaining": is_rem_worker,
-                "all_parts_ranges": all_parts_ranges if is_rem_worker else [],
-            }
-            with open(args_json, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False)
-
-            cmd = [
-                bpy.app.binary_path,
-                "--background",
-                "--factory-startup",
-                "--python",
-                worker_script,
-                "--",
-                args_json,
-            ]
+        for _ in range(actual_workers):
             proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -532,6 +540,8 @@ def start_job(context, target_obj, parts_map, new_collection, worker_count=None)
     except Exception as exc:
         for p in procs:
             try:
+                if p.stdin:
+                    p.stdin.close()
                 p.terminate()
             except Exception:
                 pass
@@ -541,6 +551,7 @@ def start_job(context, target_obj, parts_map, new_collection, worker_count=None)
     job = _BackgroundSplitJob(
         procs=procs,
         msg_queue=msg_queue,
+        pending_tasks=pending_tasks,
         temp_dir=temp_dir,
         orig_obj_name=target_obj.name,
         orig_mat_names=orig_mat_names,
@@ -550,7 +561,6 @@ def start_job(context, target_obj, parts_map, new_collection, worker_count=None)
         new_col_name=new_collection.name,
         total_parts=len(parts_map),
         worker_count=actual_workers,
-        worker_totals=[len(s) for s in shards],
     )
     _active_job = job
     _last_status_message = ""
@@ -575,6 +585,11 @@ def cancel_job():
 
     job.cancelled = True
     for proc in job.procs:
+        try:
+            if proc and proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
         try:
             if proc and proc.poll() is None:
                 proc.terminate()

@@ -61,22 +61,18 @@ class INIPS_PT_PartsSeperatorPanel(Panel):
             else:
                 box.label(text=f"진행 중: {done} / {total} ({pct}%)")
 
-            # 2) 워커별 개별 진행바 및 현재 작업 파츠 표시
+            # 2) 워커별 실시간 작업 상태 표시 (동적 큐: 각 워커의 누적 처리 수 + 현재 파츠)
             workers = status.get("workers") or []
             if workers:
                 w_col = box.column(align=True)
-                has_progress = hasattr(w_col, "progress")
                 for w in workers:
                     wid = w["id"] + 1
                     w_done = w["completed"]
-                    w_total = max(1, w["total"])
-                    w_factor = min(1.0, w_done / w_total)
                     w_name = w["current_name"]
                     w_state = w["state"]
 
                     if w_state == "done":
-                        w_factor = 1.0
-                        w_text = f"W{wid} ({w_done}/{w['total']}) 완료"
+                        w_text = f"W{wid} ({w_done}개 완료) 완료"
                         icon = "CHECKMARK"
                     elif w_state == "error":
                         w_text = f"W{wid} 오류"
@@ -85,17 +81,10 @@ class INIPS_PT_PartsSeperatorPanel(Panel):
                         w_text = f"W{wid} 초기화 중..."
                         icon = "TIME"
                     else:
-                        w_text = f"W{wid} ({w_done}/{w['total']}) {w_name}"
+                        w_text = f"W{wid} ({w_done}개) {w_name}"
                         icon = "PLAY"
 
-                    if has_progress:
-                        w_col.progress(
-                            factor=w_factor,
-                            type="BAR",
-                            text=w_text,
-                        )
-                    else:
-                        w_col.label(text=w_text, icon=icon)
+                    w_col.label(text=w_text, icon=icon)
 
             box.operator("inips.cancel_separate_parts", text="작업 취소", icon="CANCEL")
         else:
