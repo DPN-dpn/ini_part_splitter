@@ -6,6 +6,10 @@ from .parsers import ALL_PARSERS
 from .parsers.drawindexed import DrawIndexedParser
 
 
+_COMMENT_RE = re.compile(r"^[;#]\s*(.*?)(?:\s*\(\d+\))?\s*$")
+_VAR_RE = re.compile(r"(?:global\s+)?(\$\w+)\s*=\s*(\d+)", re.IGNORECASE)
+
+
 @dataclass
 class PartInfo:
     name: str
@@ -28,7 +32,7 @@ def _extract_draw_entries_from_lines(
             parsers.append(cls())
 
     def _parse_comment(line: str) -> str:
-        m = re.match(r"^[;#]\s*(.*?)(?:\s*\(\d+\))?\s*$", line)
+        m = _COMMENT_RE.match(line)
         return m.group(1).strip() if m else line.lstrip(";#").strip()
 
     temp_results = []
@@ -69,19 +73,24 @@ def _extract_draw_entries_from_lines(
             temp_results.append({**result, "comment": last_comment})
             break  # 한 줄은 한 파서만 처리
 
-    # 주석 그룹별 이름 결정
-    comment_groups: Dict[str, list] = {}
+    # 주석 그룹별 이름 결정 (O(N) 카운터 방식)
+    comment_totals: Dict[str, int] = {}
     for item in temp_results:
         c = item["comment"]
         if c:
-            comment_groups.setdefault(c, []).append(item)
+            comment_totals[c] = comment_totals.get(c, 0) + 1
 
+    comment_seen: Dict[str, int] = {}
     out: List[PartInfo] = []
     for item in temp_results:
         c = item["comment"]
         if c:
-            group = comment_groups[c]
-            name = c if len(group) == 1 else f"{c}_{group.index(item) + 1}"
+            if comment_totals[c] == 1:
+                name = c
+            else:
+                idx = comment_seen.get(c, 0) + 1
+                comment_seen[c] = idx
+                name = f"{c}_{idx}"
         else:
             name = f"part_{counter}"
             counter += 1
@@ -115,8 +124,12 @@ def _build_parts_map_dataclass(
     variables: Dict[str, int] = {}
     for sec_name, lines in sections.items():
         for line in lines:
+            if "$" not in line:
+                continue
             line = _strip_inline_comment(line)
-            match = re.search(r'(?:global\s+)?(\$\w+)\s*=\s*(\d+)', line, re.IGNORECASE)
+            if "$" not in line:
+                continue
+            match = _VAR_RE.search(line)
             if match:
                 variables[match.group(1).lower()] = int(match.group(2))
 
@@ -158,7 +171,8 @@ def _build_parts_map_dataclass(
     counter = 1
     parts: List[PartInfo] = []
     for sec, start, end in ordered_ranges:
-        sec_lines = list(sections.get(sec, []))[start:end]
+        raw_lines = sections.get(sec, ())
+        sec_lines = raw_lines[start:end] if isinstance(raw_lines, (list, tuple)) else list(raw_lines)[start:end]
         new_parts, counter = _extract_draw_entries_from_lines(sec_lines, counter, variables)
         parts.extend(new_parts)
 

@@ -26,6 +26,8 @@ class TTLParser(BaseDrawParser):
         self._ttl_2 = None
 
     def is_relevant(self, line_lower: str) -> bool:
+        if "ttl" not in line_lower:
+            return False
         return (
             self._RE_TTL_1.search(line_lower) is not None
             or self._RE_TTL_2.search(line_lower) is not None

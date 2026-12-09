@@ -2,6 +2,9 @@ from collections import OrderedDict
 import re
 
 
+_RUN_RE = re.compile(r"^\s*run\s*=\s*(.+)$", re.IGNORECASE)
+
+
 def _strip_inline_comments(value: str) -> str:
     # ';' 또는 '#' 이후는 주석으로 취급
     for sep in (";", "#"):
@@ -15,12 +18,13 @@ def _expand_section(
     name: str,
     stack: set,
     ini_sections: dict,
-    memo: dict = {},
+    memo: dict = None,
     recursion_marker_fmt="; [defunctionalize_sections] recursion skipped: {}",
 ) -> list:
+    if memo is None:
+        memo = {}
     if name in memo:
-        # 캐시 복사 반환 (외부에서 수정될 수 있으므로 복사)
-        return list(memo[name])
+        return memo[name]
     if name not in ini_sections:
         return []
     if name in stack:
@@ -30,15 +34,13 @@ def _expand_section(
     stack.add(name)
     out_lines = []
     for line in ini_sections[name]:
-        # run = ... 형식 검사 (대소문자 무시)
-        if re.match(r"^\s*run\s*=", line, re.IGNORECASE):
-            parts = line.split("=", 1)
-            if len(parts) == 2:
-                target = _strip_inline_comments(parts[1])
-                if (
-                    target
-                    and target in ini_sections
-                ):
+        # 빠른 사전 필터: 'r'/'R'로 시작하지 않으면 run 구문이 아님
+        stripped = line.lstrip()
+        if stripped and stripped[0] in ("r", "R"):
+            m = _RUN_RE.match(line)
+            if m:
+                target = _strip_inline_comments(m.group(1))
+                if target and target in ini_sections:
                     expanded = _expand_section(
                         target, stack, ini_sections, memo, recursion_marker_fmt
                     )
@@ -46,8 +48,8 @@ def _expand_section(
                     continue  # run 라인은 확장된 내용으로 대체됨
         out_lines.append(line)
     stack.remove(name)
-    memo[name] = list(out_lines)
-    return list(out_lines)
+    memo[name] = out_lines
+    return out_lines
 
 
 def defunctionalize_sections(ini_sections):
@@ -77,10 +79,11 @@ def defunctionalize_sections(ini_sections):
     run_targets = set()
     for lines in ini_sections.values():
         for line in lines:
-            if re.match(r"^\s*run\s*=", line, re.IGNORECASE):
-                parts = line.split("=", 1)
-                if len(parts) == 2:
-                    target = _strip_inline_comments(parts[1])
+            stripped = line.lstrip()
+            if stripped and stripped[0] in ("r", "R"):
+                m = _RUN_RE.match(line)
+                if m:
+                    target = _strip_inline_comments(m.group(1))
                     if target and target in ini_sections:
                         run_targets.add(target)
 
@@ -89,8 +92,8 @@ def defunctionalize_sections(ini_sections):
     for sec_name in ini_sections:
         if sec_name in run_targets:  # ← 참조된 섹션은 제외
             continue
-        result[sec_name] = _expand_section(
-            sec_name, set(), ini_sections, memo, recursion_marker_fmt
+        result[sec_name] = list(
+            _expand_section(sec_name, set(), ini_sections, memo, recursion_marker_fmt)
         )
 
     return result

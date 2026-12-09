@@ -1,3 +1,4 @@
+import os
 import bpy
 from bpy.types import PropertyGroup
 from bpy.props import StringProperty, EnumProperty, IntProperty, CollectionProperty
@@ -35,6 +36,16 @@ def register():
         items=_inips_resource_items,
         default=0,
     )
+    cpu_cnt = os.cpu_count() or 2
+    default_workers = min(4, max(1, cpu_cnt // 2))
+    max_workers = min(16, max(1, cpu_cnt))
+    bpy.types.Scene.inips_worker_count = IntProperty(
+        name="병렬 워커 수",
+        description="백그라운드에서 동시에 실행할 Blender 워커 프로세스 수입니다",
+        default=default_workers,
+        min=1,
+        max=max_workers,
+    )
 
     # drawindexed
     bpy.types.Scene.inips_drawindexed_start = IntProperty(
@@ -59,6 +70,7 @@ def unregister():
     del bpy.types.Scene.inips_drawindexed_count
     del bpy.types.Scene.inips_drawindexed_start
 
+    del bpy.types.Scene.inips_worker_count
     del bpy.types.Scene.inips_resource
     del bpy.types.Scene.inips_ini_path
 
