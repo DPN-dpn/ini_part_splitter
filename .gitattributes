@@ -1,0 +1,9 @@
+# 릴리즈(git archive) 패키징 시 애드온 실행에 불필요한 파일 제외
+.gitignore export-ignore
+.gitattributes export-ignore
+LICENSE export-ignore
+*.md export-ignore
+.github export-ignore
+__pycache__ export-ignore
+*.pyc export-ignore
+*.pyo export-ignore
